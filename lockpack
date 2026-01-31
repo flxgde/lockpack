@@ -1,0 +1,727 @@
+#!/bin/bash
+set -e
+
+# ============================================================================
+# lockpack - Extract and bundle npm dependencies from package-lock.json
+# Version: 1.0.0
+# Author: https://github.com/flxgde
+#
+# License: MIT License with Commons Clause
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software to use, copy, modify, merge, publish, and distribute for any
+# purpose, including commercial use, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# "Commons Clause" License Condition v1.0:
+# The Software may not be sold, or included in any product or service that is
+# sold, without explicit permission from the author.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+# ============================================================================
+
+VERSION="1.0.0"
+AUTHOR="https://github.com/flxgde"
+
+# Timing functions
+get_timestamp() {
+  if [[ "$OSTYPE" == "darwin"* ]]; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  else
+    date +%s%3N
+  fi
+}
+
+format_duration() {
+  local ms=$1
+  if [ "$ms" -lt 1000 ]; then
+    echo "${ms}ms"
+  elif [ "$ms" -lt 60000 ]; then
+    echo "$(echo "scale=1; $ms/1000" | bc)s"
+  else
+    local mins=$((ms / 60000))
+    local secs=$(echo "scale=1; ($ms % 60000)/1000" | bc)
+    echo "${mins}m ${secs}s"
+  fi
+}
+
+usage() {
+  echo "Usage: $0 -i <package-lock.json> [--out-dir <dir>] [-t <types>] [-d] [-p <threads>] [-v]"
+  echo "           [--platform <os-cpu>] [--exclude <pattern>] [--skip-reorder] [--skip-archive] [--no-delete]"
+  echo ""
+  echo "  -i  Path to package-lock.json (required)"
+  echo "  --out-dir      Output directory (default: .package-lock-extractor)"
+  echo "  -t  Dependency types to include, comma-separated (default: all)"
+  echo "      Types: prod, dev, optional, peer, all"
+  echo "      Example: -t prod,dev"
+  echo "  -d, --dry-run    List packages by type without downloading"
+  echo "  -p  Number of parallel downloads/reorder threads (default: 3)"
+  echo "  -v, --verbose    Show detailed output instead of progress bar"
+  echo "  --platform     Target platform for optional deps (e.g., linux-x64, darwin-arm64)"
+  echo "                 Filters packages with os/cpu constraints. Use 'all' for all platforms."
+  echo "  --exclude      Exclude packages matching pattern (glob-style, can be used multiple times)"
+  echo "                 Example: --exclude '@types/*' --exclude 'eslint-*'"
+  echo ""
+  echo "  --skip-reorder   Skip reordering into Artifactory structure (implies --skip-archive)"
+  echo "  --skip-archive   Skip creating the final zip archive"
+  echo "  --no-delete      Keep intermediate files (downloads and reordered files)"
+  echo ""
+  echo "  --version        Show version information"
+  echo "  --help           Show this help message"
+  exit 1
+}
+
+show_version() {
+  echo "lockpack v${VERSION}"
+  echo "Author: ${AUTHOR}"
+  echo "License: MIT + Commons Clause (free to use, cannot sell)"
+  exit 0
+}
+
+# Progress bar function
+progress_bar() {
+  local current=$1
+  local total=$2
+  local width=40
+  local percent=$((current * 100 / total))
+  local filled=$((current * width / total))
+  local empty=$((width - filled))
+  printf "\r  [%s%s] %d/%d (%d%%)" \
+    "$(printf '#%.0s' $(seq 1 $filled 2>/dev/null) 2>/dev/null)" \
+    "$(printf ' %.0s' $(seq 1 $empty 2>/dev/null) 2>/dev/null)" \
+    "$current" "$total" "$percent"
+}
+
+DEP_TYPES="all"
+DRY_RUN=false
+PARALLEL=3
+SKIP_REORDER=false
+SKIP_ARCHIVE=false
+NO_DELETE=false
+VERBOSE=false
+PLATFORM="all"
+EXCLUDE_PATTERNS=()
+
+# Parse long options first
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --skip-reorder) SKIP_REORDER=true; SKIP_ARCHIVE=true; shift ;;
+    --skip-archive) SKIP_ARCHIVE=true; shift ;;
+    --no-delete) NO_DELETE=true; shift ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    --verbose) VERBOSE=true; shift ;;
+    --out-dir) OUTPUT_DIR="$2"; shift 2 ;;
+    --platform) PLATFORM="$2"; shift 2 ;;
+    --exclude) EXCLUDE_PATTERNS+=("$2"); shift 2 ;;
+    --version) show_version ;;
+    --help) usage ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+set -- "${ARGS[@]}"
+
+while getopts "i:t:dp:v" opt; do
+  case $opt in
+    i) INPUT_FILE="$OPTARG" ;;
+    t) DEP_TYPES="$OPTARG" ;;
+    d) DRY_RUN=true ;;
+    p) PARALLEL="$OPTARG" ;;
+    v) VERBOSE=true ;;
+    *) usage ;;
+  esac
+done
+
+if [ -z "$INPUT_FILE" ]; then
+  usage
+fi
+
+# Default output directory
+USE_DEFAULT_OUTPUT=false
+if [ -z "$OUTPUT_DIR" ]; then
+  OUTPUT_DIR=".package-lock-extractor"
+  USE_DEFAULT_OUTPUT=true
+fi
+
+if [ ! -f "$INPUT_FILE" ]; then
+  echo "Error: File not found: $INPUT_FILE"
+  exit 1
+fi
+
+# Parse dependency types
+INCLUDE_PROD=false
+INCLUDE_DEV=false
+INCLUDE_OPTIONAL=false
+INCLUDE_PEER=false
+
+if [ "$DEP_TYPES" = "all" ]; then
+  INCLUDE_PROD=true
+  INCLUDE_DEV=true
+  INCLUDE_OPTIONAL=true
+  INCLUDE_PEER=true
+else
+  IFS=',' read -ra TYPES <<< "$DEP_TYPES"
+  for type in "${TYPES[@]}"; do
+    case "$type" in
+      prod) INCLUDE_PROD=true ;;
+      dev) INCLUDE_DEV=true ;;
+      optional) INCLUDE_OPTIONAL=true ;;
+      peer) INCLUDE_PEER=true ;;
+      *) echo "Unknown type: $type"; usage ;;
+    esac
+  done
+fi
+
+# Parse platform (os-cpu format)
+if [ "$PLATFORM" = "all" ]; then
+  PLATFORM_OS="all"
+  PLATFORM_CPU="all"
+else
+  PLATFORM_OS="${PLATFORM%-*}"
+  PLATFORM_CPU="${PLATFORM#*-}"
+fi
+
+# Convert exclude patterns to JSON array
+EXCLUDE_JSON="[]"
+if [ ${#EXCLUDE_PATTERNS[@]} -gt 0 ]; then
+  EXCLUDE_JSON=$(printf '%s\n' "${EXCLUDE_PATTERNS[@]}" | jq -R . | jq -s .)
+fi
+
+# Function to check if package matches exclude patterns (for bash filtering)
+matches_exclude() {
+  local pkg="$1"
+  for pattern in "${EXCLUDE_PATTERNS[@]}"; do
+    # Convert glob pattern to regex
+    local regex="^${pattern//\*/.*}$"
+    if [[ "$pkg" =~ $regex ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$DRY_RUN" = true ]; then
+  # Dry run: output packages categorized by type
+  jq -r --argjson prod "$INCLUDE_PROD" \
+        --argjson dev "$INCLUDE_DEV" \
+        --argjson optional "$INCLUDE_OPTIONAL" \
+        --argjson peer "$INCLUDE_PEER" \
+        --arg platform_os "$PLATFORM_OS" \
+        --arg platform_cpu "$PLATFORM_CPU" \
+        --argjson excludes "$EXCLUDE_JSON" '
+    .packages as $pkgs |
+
+    def pkg_name:
+      split("node_modules/") | .[-1] | split("/") |
+      if (.[0] | startswith("@")) then .[0] + "/" + .[1] else .[0] end;
+
+    def get_name: if .value.name != null then .value.name else (.key | pkg_name) end;
+
+    def format_pkg: get_name + "@" + .value.version;
+
+    # Check if package matches platform constraints
+    def matches_platform:
+      ($platform_os == "all" and $platform_cpu == "all") or
+      (
+        ((.value.os == null) or (.value.os | index($platform_os))) and
+        ((.value.cpu == null) or (.value.cpu | index($platform_cpu)))
+      );
+
+    # Check if package matches any exclude pattern (glob-style)
+    def matches_exclude:
+      get_name as $name |
+      any($excludes[]; . as $pat |
+        ($pat | gsub("\\*"; ".*") | "^" + . + "$") as $regex |
+        $name | test($regex)
+      );
+
+    def not_excluded: (($excludes | length) == 0) or (matches_exclude | not);
+
+    # Prod packages
+    (if $prod then
+      "PROD:",
+      ($pkgs | to_entries[] | select(.key != "") |
+        select((.value.dev != true) and (.value.optional != true)) |
+        select(matches_platform) | select(not_excluded) |
+        "  " + format_pkg)
+    else empty end),
+
+    # Dev packages
+    (if $dev then
+      "",
+      "DEV:",
+      ($pkgs | to_entries[] | select(.key != "") |
+        select(.value.dev == true) |
+        select(matches_platform) | select(not_excluded) |
+        "  " + format_pkg)
+    else empty end),
+
+    # Optional packages
+    (if $optional then
+      "",
+      "OPTIONAL:",
+      ($pkgs | to_entries[] | select(.key != "") |
+        select(.value.optional == true) |
+        select(matches_platform) | select(not_excluded) |
+        "  " + format_pkg)
+    else empty end),
+
+    # Peer packages
+    (if $peer then
+      "",
+      "PEER:",
+      ([
+        $pkgs | to_entries[] | select(.value.peerDependencies != null) |
+        .value.peerDependencies | keys[]
+      ] | unique[] as $name |
+      # Check if peer dep name is excluded
+      if any($excludes[]; . as $pat |
+        ($pat | gsub("\\*"; ".*") | "^" + . + "$") as $regex |
+        $name | test($regex)) then empty
+      else
+        ($pkgs | to_entries[] | select(.key != "") |
+          select((.key | pkg_name) == $name) |
+          select(matches_platform) |
+          .value.version
+        ) as $version |
+        select($version != null) |
+        "  " + $name + "@" + $version
+      end)
+    else empty end),
+
+    # Excluded packages (show what was excluded)
+    (if ($excludes | length) > 0 then
+      "",
+      "EXCLUDED:",
+      ($pkgs | to_entries[] | select(.key != "") |
+        select(matches_exclude) |
+        "  " + format_pkg)
+    else empty end)
+  ' "$INPUT_FILE"
+
+  # Print summary
+  echo ""
+  echo "---"
+  COUNTS=$(jq -r --argjson prod "$INCLUDE_PROD" \
+                 --argjson dev "$INCLUDE_DEV" \
+                 --argjson optional "$INCLUDE_OPTIONAL" \
+                 --argjson peer "$INCLUDE_PEER" \
+                 --arg platform_os "$PLATFORM_OS" \
+                 --arg platform_cpu "$PLATFORM_CPU" \
+                 --argjson excludes "$EXCLUDE_JSON" '
+    .packages as $pkgs |
+
+    def pkg_name:
+      split("node_modules/") | .[-1] | split("/") |
+      if (.[0] | startswith("@")) then .[0] + "/" + .[1] else .[0] end;
+
+    def get_name: if .value.name != null then .value.name else (.key | pkg_name) end;
+
+    def matches_platform:
+      ($platform_os == "all" and $platform_cpu == "all") or
+      (
+        ((.value.os == null) or (.value.os | index($platform_os))) and
+        ((.value.cpu == null) or (.value.cpu | index($platform_cpu)))
+      );
+
+    def matches_exclude:
+      get_name as $name |
+      any($excludes[]; . as $pat |
+        ($pat | gsub("\\*"; ".*") | "^" + . + "$") as $regex |
+        $name | test($regex)
+      );
+
+    def not_excluded: (($excludes | length) == 0) or (matches_exclude | not);
+
+    {
+      prod: (if $prod then [$pkgs | to_entries[] | select(.key != "") |
+        select((.value.dev != true) and (.value.optional != true)) |
+        select(matches_platform) | select(not_excluded)] | length else 0 end),
+      dev: (if $dev then [$pkgs | to_entries[] | select(.key != "") |
+        select(.value.dev == true) |
+        select(matches_platform) | select(not_excluded)] | length else 0 end),
+      optional: (if $optional then [$pkgs | to_entries[] | select(.key != "") |
+        select(.value.optional == true) |
+        select(matches_platform) | select(not_excluded)] | length else 0 end),
+      peer: (if $peer then [
+        [
+          $pkgs | to_entries[] | select(.value.peerDependencies != null) |
+          .value.peerDependencies | keys[]
+        ] | unique[] as $name |
+        if any($excludes[]; . as $pat |
+          ($pat | gsub("\\*"; ".*") | "^" + . + "$") as $regex |
+          $name | test($regex)) then empty
+        else
+          $pkgs | to_entries[] | select(.key != "") |
+          select((.key | pkg_name) == $name) |
+          select(matches_platform) |
+          .value.version |
+          select(. != null)
+        end
+      ] | length else 0 end),
+      excluded: [$pkgs | to_entries[] | select(.key != "") | select(matches_exclude)] | length
+    } |
+    "SUMMARY: prod=\(.prod) dev=\(.dev) optional=\(.optional) peer=\(.peer) excluded=\(.excluded) total=\(.prod + .dev + .optional + .peer)"
+  ' "$INPUT_FILE")
+  echo "$COUNTS"
+  exit 0
+fi
+
+# Show startup message
+echo "lockpack v${VERSION} - ${AUTHOR}"
+echo ""
+
+# Initialize timing
+START_TIME=$(get_timestamp)
+DOWNLOAD_TIME=0
+REORDER_TIME=0
+ARCHIVE_TIME=0
+
+# Get app name and version from package-lock.json
+APP_NAME=$(jq -r '.name // "app"' "$INPUT_FILE" | sed 's/[@\/\\:*?"<>|]/-/g; s/^-//; s/-\+/-/g')
+APP_VERSION=$(jq -r '.version // "0.0.0"' "$INPUT_FILE")
+
+# Store original working directory
+ORIG_DIR=$(pwd)
+
+# Convert to absolute paths
+OUTPUT_DIR=$(mkdir -p "$OUTPUT_DIR" && cd "$OUTPUT_DIR" && pwd)
+INPUT_FILE=$(cd "$(dirname "$INPUT_FILE")" && pwd)/$(basename "$INPUT_FILE")
+
+# Set up directories
+DOWNLOAD_DIR="$OUTPUT_DIR/.download"
+mkdir -p "$DOWNLOAD_DIR"
+
+PACKAGES=$(jq -r --argjson prod "$INCLUDE_PROD" \
+                 --argjson dev "$INCLUDE_DEV" \
+                 --argjson optional "$INCLUDE_OPTIONAL" \
+                 --argjson peer "$INCLUDE_PEER" \
+                 --arg platform_os "$PLATFORM_OS" \
+                 --arg platform_cpu "$PLATFORM_CPU" \
+                 --argjson excludes "$EXCLUDE_JSON" '
+  .packages as $pkgs |
+
+  def pkg_name:
+    split("node_modules/") | .[-1] | split("/") |
+    if (.[0] | startswith("@")) then .[0] + "/" + .[1] else .[0] end;
+
+  def get_name: if .value.name != null then .value.name else (.key | pkg_name) end;
+
+  def matches_platform:
+    ($platform_os == "all" and $platform_cpu == "all") or
+    (
+      ((.value.os == null) or (.value.os | index($platform_os))) and
+      ((.value.cpu == null) or (.value.cpu | index($platform_cpu)))
+    );
+
+  def matches_exclude:
+    get_name as $name |
+    any($excludes[]; . as $pat |
+      ($pat | gsub("\\*"; ".*") | "^" + . + "$") as $regex |
+      $name | test($regex)
+    );
+
+  def not_excluded: (($excludes | length) == 0) or (matches_exclude | not);
+
+  # Regular packages filtered by type
+  (
+    $pkgs | to_entries[] | select(.key != "") |
+    select(
+      ($prod and (.value.dev != true) and (.value.optional != true)) or
+      ($dev and .value.dev == true) or
+      ($optional and .value.optional == true)
+    ) |
+    select(matches_platform) | select(not_excluded) |
+    get_name + "@" + .value.version
+  ),
+
+  # Peer dependencies
+  (
+    if $peer then
+      [
+        $pkgs | to_entries[] | select(.value.peerDependencies != null) |
+        .value.peerDependencies | keys[]
+      ] | unique[] as $name |
+      if any($excludes[]; . as $pat |
+        ($pat | gsub("\\*"; ".*") | "^" + . + "$") as $regex |
+        $name | test($regex)) then empty
+      else
+        ($pkgs | to_entries[] | select(.key != "") |
+          select((.key | pkg_name) == $name) |
+          select(matches_platform) |
+          .value.version
+        ) as $version |
+        select($version != null) |
+        $name + "@" + $version
+      end
+    else
+      empty
+    end
+  )
+' "$INPUT_FILE" | sort -u)
+
+PACKAGE_COUNT=$(echo "$PACKAGES" | grep -c . || echo 0)
+
+if [ "$VERBOSE" = true ]; then
+  echo "Detected $PACKAGE_COUNT packages (types: $DEP_TYPES)"
+fi
+
+if [ "$PACKAGE_COUNT" -eq 0 ]; then
+  echo "No packages found."
+  exit 0
+fi
+
+# Step 1: Download packages
+DOWNLOAD_START=$(get_timestamp)
+cd "$DOWNLOAD_DIR"
+
+# Check for already downloaded packages
+EXISTING_COUNT=$(find . -maxdepth 1 -name "*.tgz" 2>/dev/null | wc -l | tr -d ' ')
+
+# Filter out already downloaded packages
+PACKAGES_TO_DOWNLOAD=""
+SKIPPED_COUNT=0
+while read -r pkg; do
+  [ -z "$pkg" ] && continue
+  # Convert package name to expected filename pattern (npm pack naming)
+  # @scope/name@version -> scope-name-version.tgz
+  # name@version -> name-version.tgz
+  pkg_filename=$(echo "$pkg" | sed 's/@/-/g; s/\//-/g; s/^-//').tgz
+  if [ -f "$pkg_filename" ]; then
+    SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+    [ "$VERBOSE" = true ] && echo "  Skipping $pkg (already downloaded)"
+  else
+    PACKAGES_TO_DOWNLOAD="${PACKAGES_TO_DOWNLOAD}${pkg}"$'\n'
+  fi
+done <<< "$PACKAGES"
+
+DOWNLOAD_COUNT=$((PACKAGE_COUNT - SKIPPED_COUNT))
+
+echo ""
+if [ "$SKIPPED_COUNT" -gt 0 ]; then
+  echo "1. Downloading $DOWNLOAD_COUNT dependencies ($SKIPPED_COUNT already cached)"
+else
+  echo "1. Downloading $DOWNLOAD_COUNT dependencies"
+fi
+
+if [ "$DOWNLOAD_COUNT" -eq 0 ]; then
+  echo "  All packages already downloaded"
+else
+  if [ "$VERBOSE" = true ]; then
+    download_package() {
+      local pkg="$1"
+      if [ -n "$pkg" ]; then
+        echo "  Downloading $pkg..."
+        if npm pack "$pkg" >/dev/null 2>&1; then
+          echo "  Done: $pkg"
+        else
+          echo "  FAILED: $pkg" >&2
+        fi
+      fi
+    }
+    export -f download_package
+    echo "$PACKAGES_TO_DOWNLOAD" | xargs -P "$PARALLEL" -I {} bash -c 'download_package "$@"' _ {}
+  else
+    # Progress bar mode - count .tgz files to track progress
+    download_package_silent() {
+      local pkg="$1"
+      if [ -n "$pkg" ]; then
+        npm pack "$pkg" >/dev/null 2>&1
+      fi
+    }
+    export -f download_package_silent
+
+    # Start downloads in background
+    echo "$PACKAGES_TO_DOWNLOAD" | xargs -P "$PARALLEL" -I {} bash -c 'download_package_silent "$@"' _ {} &
+    DOWNLOAD_PID=$!
+
+    # Show progress bar by counting downloaded files
+    while kill -0 $DOWNLOAD_PID 2>/dev/null; do
+      CURRENT=$(find . -maxdepth 1 -name "*.tgz" 2>/dev/null | wc -l | tr -d ' ')
+      PROGRESS=$((CURRENT - EXISTING_COUNT + SKIPPED_COUNT))
+      progress_bar "$PROGRESS" "$PACKAGE_COUNT"
+      sleep 0.3
+    done
+    wait $DOWNLOAD_PID 2>/dev/null || true
+    progress_bar "$PACKAGE_COUNT" "$PACKAGE_COUNT"
+    echo ""
+  fi
+fi
+DOWNLOAD_TIME=$(($(get_timestamp) - DOWNLOAD_START))
+
+# Step 2: Reorder packages (unless skipped)
+REORDER_START=$(get_timestamp)
+if [ "$SKIP_REORDER" = true ]; then
+  echo ""
+  echo "Skipping reorder (--skip-reorder)"
+  echo "Done! Downloaded packages are in: $DOWNLOAD_DIR"
+  exit 0
+fi
+
+echo ""
+echo "2. Reordering dependencies"
+
+# Count files for progress
+TGZ_FILES=("$DOWNLOAD_DIR"/*.tgz)
+TGZ_COUNT=${#TGZ_FILES[@]}
+
+# Reorder function for parallel execution
+reorder_package() {
+  local tgz="$1"
+  local output_dir="$2"
+  local verbose="$3"
+  local result_dir="$4"
+
+  [ -e "$tgz" ] || return 0
+
+  local filename=$(basename "$tgz")
+
+  # Extract package.json from tgz (can be in package/ or other folder)
+  local pkg_json_path=$(tar -tzf "$tgz" 2>/dev/null | grep -E '^[^/]+/package\.json$' | head -1)
+  if [ -z "$pkg_json_path" ]; then
+    [ "$verbose" = "true" ] && echo "  Skipping $filename — no package.json found"
+    return 0
+  fi
+  local pkg_json=$(tar -xOzf "$tgz" "$pkg_json_path" 2>/dev/null) || {
+    [ "$verbose" = "true" ] && echo "  Skipping $filename — could not extract package.json"
+    return 0
+  }
+
+  local name=$(echo "$pkg_json" | jq -r '.name // empty')
+  local version=$(echo "$pkg_json" | jq -r '.version // empty')
+
+  if [ -z "$name" ] || [ -z "$version" ]; then
+    [ "$verbose" = "true" ] && echo "  Skipping $filename — invalid package.json"
+    return 0
+  fi
+
+  # Handle scoped vs non-scoped packages
+  local target_folder
+  local pkg_name
+  if [[ "$name" == @* ]]; then
+    local scope="${name%%/*}"
+    pkg_name="${name#*/}"
+    target_folder="$output_dir/$scope/$pkg_name/-"
+  else
+    pkg_name="$name"
+    target_folder="$output_dir/$pkg_name/-"
+  fi
+
+  mkdir -p "$target_folder"
+
+  local new_filename="${pkg_name}-${version}.tgz"
+  cp "$tgz" "$target_folder/$new_filename"
+
+  # Track successful reorders
+  echo "$target_folder/$new_filename" >> "$result_dir/reordered.txt"
+
+  [ "$verbose" = "true" ] && echo "  Moved $filename -> $target_folder/$new_filename"
+}
+export -f reorder_package
+
+# Create temp dir for tracking results
+REORDER_RESULT_DIR=$(mktemp -d)
+
+if [ "$VERBOSE" = true ]; then
+  for tgz in "${TGZ_FILES[@]}"; do
+    reorder_package "$tgz" "$OUTPUT_DIR" "true" "$REORDER_RESULT_DIR"
+  done
+else
+  # Parallel reordering with progress bar
+  printf '%s\n' "${TGZ_FILES[@]}" | xargs -P "$PARALLEL" -I {} bash -c 'reorder_package "$@"' _ {} "$OUTPUT_DIR" "false" "$REORDER_RESULT_DIR" &
+  REORDER_PID=$!
+
+  while kill -0 $REORDER_PID 2>/dev/null; do
+    if [ -f "$REORDER_RESULT_DIR/reordered.txt" ]; then
+      CURRENT=$(wc -l < "$REORDER_RESULT_DIR/reordered.txt" | tr -d ' ')
+    else
+      CURRENT=0
+    fi
+    progress_bar "$CURRENT" "$TGZ_COUNT"
+    sleep 0.2
+  done
+  wait $REORDER_PID 2>/dev/null || true
+  progress_bar "$TGZ_COUNT" "$TGZ_COUNT"
+  echo ""
+fi
+
+REORDERED_COUNT=0
+[ -f "$REORDER_RESULT_DIR/reordered.txt" ] && REORDERED_COUNT=$(wc -l < "$REORDER_RESULT_DIR/reordered.txt" | tr -d ' ')
+rm -rf "$REORDER_RESULT_DIR"
+REORDER_TIME=$(($(get_timestamp) - REORDER_START))
+
+# Step 3: Create archive (unless skipped)
+ARCHIVE_START=$(get_timestamp)
+if [ "$SKIP_ARCHIVE" = true ]; then
+  # Clean up download directory
+  if [ "$NO_DELETE" = false ]; then
+    rm -rf "$DOWNLOAD_DIR"
+  fi
+  echo ""
+  echo "Skipping archive (--skip-archive)"
+  echo "Done! Reordered packages are in: $OUTPUT_DIR"
+  exit 0
+fi
+
+echo ""
+ARCHIVE_NAME="${APP_NAME}-${APP_VERSION}-dependencies.zip"
+echo "3. Packaging"
+
+cd "$OUTPUT_DIR"
+
+# Count expected .tgz files before archiving
+EXPECTED_TGZ=$(find . -name "*.tgz" -not -path "./.download/*" | wc -l | tr -d ' ')
+
+if [ "$USE_DEFAULT_OUTPUT" = true ]; then
+  # Create archive in original directory, then clean up temp folder
+  zip -rq "$ORIG_DIR/$ARCHIVE_NAME" . -x ".download/*"
+
+  # Verify archive
+  ARCHIVED_TGZ=$(unzip -l "$ORIG_DIR/$ARCHIVE_NAME" 2>/dev/null | grep -c "\.tgz$" || echo 0)
+  if [ "$ARCHIVED_TGZ" -ne "$EXPECTED_TGZ" ]; then
+    echo "  WARNING: Archive verification failed! Expected $EXPECTED_TGZ files, found $ARCHIVED_TGZ"
+  else
+    echo "  Verified: $ARCHIVED_TGZ packages in archive"
+  fi
+
+  cd "$ORIG_DIR"
+  if [ "$NO_DELETE" = false ]; then
+    rm -rf "$OUTPUT_DIR"
+  fi
+  echo "  Created: $ARCHIVE_NAME"
+  ARCHIVE_TIME=$(($(get_timestamp) - ARCHIVE_START))
+  FINAL_PATH="$ORIG_DIR/$ARCHIVE_NAME"
+else
+  # Create archive in output directory
+  zip -rq "$ARCHIVE_NAME" . -x ".download/*" -x "$ARCHIVE_NAME"
+
+  # Verify archive
+  ARCHIVED_TGZ=$(unzip -l "$ARCHIVE_NAME" 2>/dev/null | grep -c "\.tgz$" || echo 0)
+  if [ "$ARCHIVED_TGZ" -ne "$EXPECTED_TGZ" ]; then
+    echo "  WARNING: Archive verification failed! Expected $EXPECTED_TGZ files, found $ARCHIVED_TGZ"
+  else
+    echo "  Verified: $ARCHIVED_TGZ packages in archive"
+  fi
+
+  # Clean up reordered files (keep only the archive)
+  if [ "$NO_DELETE" = false ]; then
+    find . -mindepth 1 -maxdepth 1 ! -name "$ARCHIVE_NAME" -exec rm -rf {} +
+  fi
+  echo "  Created: $OUTPUT_DIR/$ARCHIVE_NAME"
+  ARCHIVE_TIME=$(($(get_timestamp) - ARCHIVE_START))
+  FINAL_PATH="$OUTPUT_DIR/$ARCHIVE_NAME"
+fi
+
+# Final summary
+TOTAL_TIME=$(($(get_timestamp) - START_TIME))
+echo ""
+echo "Summary"
+echo "  Packages:   $PACKAGE_COUNT"
+echo "  Download:   $(format_duration $DOWNLOAD_TIME)"
+echo "  Reorder:    $(format_duration $REORDER_TIME)"
+echo "  Archive:    $(format_duration $ARCHIVE_TIME)"
+echo "  Total:      $(format_duration $TOTAL_TIME)"
+echo ""
+echo "Done!"
